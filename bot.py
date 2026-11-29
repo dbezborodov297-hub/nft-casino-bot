@@ -1,4 +1,4 @@
-import asyncio, random, sqlite3, os, time, contextlib
+import asyncio, random, sqlite3, os, time, contextlib, string
 from html import escape
 from threading import Thread
 from flask import Flask
@@ -6,19 +6,20 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN = "9088817673:AAE1IVv-cR4x9fxGssTkxQVcHfe_OD4GPj8"        # 👈 токен от @BotFather
+BOT_TOKEN = "9088817673:AAEO6XF_12GLQf517YfYU49gljVWS8RPNyM"    # 👈 токен от @BotFather
+ADMIN_ID = 8907438590           # 👈 твой Telegram ID
 
 START_TOKENS   = 5
-GEN_REWARD     = 1                # токенов за генерацию
-GEN_COOLDOWN   = 45 * 60 * 60     # 45 часов
+GEN_REWARD     = 1
+GEN_COOLDOWN   = 45 * 60 * 60
 REF_REWARD     = 2
 REF_NEWBIE     = 1
 REF_MILESTONES = {1: 2, 3: 5, 5: 10, 10: 25, 25: 60}
 CODE_PREFIX    = "SF"
 
-# Награда промокода: 5–150 звёзд. Большие суммы (100–150) — 5%.
 BIG_CHANCE = 0.05
 BIG_MIN, BIG_MAX = 100, 150
 MID_CHANCE = 0.20
@@ -35,6 +36,10 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+
+class St(StatesGroup):
+    waiting_promo_sum = State()
+    waiting_promo_count = State()
 
 def esc(s):
     return escape(str(s)) if s else ""
@@ -81,7 +86,8 @@ def init_db():
             created_at REAL,
             stars INTEGER DEFAULT 0,
             used_by INTEGER DEFAULT 0,
-            used_at REAL DEFAULT 0
+            used_at REAL DEFAULT 0,
+            is_admin INTEGER DEFAULT 0
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS ref_ms (
             user_id INTEGER,
@@ -101,7 +107,7 @@ def init_db():
                 pass
         for col, ddl in [
             ("stars", "INTEGER DEFAULT 0"), ("used_by", "INTEGER DEFAULT 0"),
-            ("used_at", "REAL DEFAULT 0"),
+            ("used_at", "REAL DEFAULT 0"), ("is_admin", "INTEGER DEFAULT 0"),
         ]:
             try:
                 c.execute(f"ALTER TABLE codes ADD COLUMN {col} {ddl}")
@@ -231,6 +237,281 @@ HELP = (
     "/codes — созданные коды\n"
     "/ref — ссылка и награды за друзей"
 )
+
+# ═══════════ АДМИН ПАНЕЛЬ ═══════════
+
+ADMIN_KB = ReplyKeyboardMarkup(keyboard=[
+    [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="🎁 Создать промокод")],
+    [KeyboardButton(text="📋 Список промокодов"), KeyboardButton(text="📣 Рассылка")],
+    [KeyboardButton(text="💰 Выдать звёзды"), KeyboardButton(text="🔙 Назад")],
+], resize_keyboard=True)
+
+async def do_admin(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return await message.answer("❌ Доступ запрещён")
+    await state.clear()
+    
+    with db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        total_codes = conn.execute("SELECT COUNT(*) n FROM codes").fetchone()["n"]
+        active_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE used_by=0").fetchone()["n"]
+        total_stars = conn.execute("SELECT COALESCE(SUM(stars),0) s FROM users").fetchone()["s"]
+        total_tokens = conn.execute("SELECT COALESCE(SUM(tokens),0) t FROM users").fetchone()["t"]
+    
+    await message.answer(
+        f"🛠 <b>АДМИН-ПАНЕЛЬ</b>\n\n"
+        f"<blockquote>👥 Всего пользователей: {total_users}\n"
+        f"🎟 Всего кодов: {total_codes}\n"
+        f"🟢 Активных кодов: {active_codes}\n"
+        f"⭐ Всего звёзд у игроков: {total_stars}\n"
+        f"🪙 Всего токенов: {total_tokens}</blockquote>\n\n"
+        f"Выбери действие:",
+        reply_markup=ADMIN_KB, parse_mode="HTML"
+    )
+
+async def do_admin_stats(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    with db() as conn:
+        total_users = conn.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        active_users = conn.execute("SELECT COUNT(*) n FROM users WHERE activated=1").fetchone()["n"]
+        total_codes = conn.execute("SELECT COUNT(*) n FROM codes").fetchone()["n"]
+        used_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE used_by!=0").fetchone()["n"]
+        admin_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE is_admin=1").fetchone()["n"]
+        user_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE is_admin=0").fetchone()["n"]
+        total_stars_given = conn.execute("SELECT COALESCE(SUM(stars),0) s FROM codes WHERE used_by!=0").fetchone()["s"]
+    
+    await message.answer(
+        f"📊 <b>СТАТИСТИКА</b>\n\n"
+        f"<b>Пользователи</b>\n"
+        f"<blockquote>Всего: {total_users}\n"
+        f"Активированных: {active_users}\n"
+        f"Новичков: {total_users - active_users}</blockquote>\n\n"
+        f"<b>Промокоды</b>\n"
+        f"<blockquote>Всего создано: {total_codes}\n"
+        f"Админских: {admin_codes}\n"
+        f"Пользовательских: {user_codes}\n"
+        f"Использовано: {used_codes}\n"
+        f"Активных: {total_codes - used_codes}</blockquote>\n\n"
+        f"<b>Экономика</b>\n"
+        f"<blockquote>⭐ Роздано звёзд: {total_stars_given}\n"
+        f"⭐ На балансах: {conn.execute('SELECT COALESCE(SUM(stars),0) s FROM users').fetchone()['s']}\n"
+        f"🪙 Токенов у игроков: {conn.execute('SELECT COALESCE(SUM(tokens),0) t FROM users').fetchone()['t']}</blockquote>",
+        reply_markup=ADMIN_KB, parse_mode="HTML"
+    )
+
+async def do_admin_create_promo_start(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(St.waiting_promo_sum)
+    await message.answer(
+        "🎁 <b>СОЗДАНИЕ ПРОМОКОДА</b>\n\n"
+        "Введи <b>сумму звёзд</b> для промокода:\n"
+        "(от 5 до 10000)\n\n"
+        "Отмена: /cancel",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Отмена")]], resize_keyboard=True),
+        parse_mode="HTML"
+    )
+
+async def do_admin_promo_sum(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if message.text == "Отмена" or message.text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Создание промокода отменено", reply_markup=ADMIN_KB)
+        return
+    
+    try:
+        stars = int(message.text)
+        if stars < 5 or stars > 10000:
+            raise ValueError
+    except:
+        return await message.answer("❌ Неверная сумма. Введи число от 5 до 10000")
+    
+    await state.update_data(promo_stars=stars)
+    await state.set_state(St.waiting_promo_count)
+    await message.answer(
+        f"✅ Сумма: <b>{stars} ⭐</b>\n\n"
+        f"Теперь введи <b>количество активаций</b>:\n"
+        "(от 1 до 10000)\n\n"
+        "Отмена: /cancel",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Отмена")]], resize_keyboard=True),
+        parse_mode="HTML"
+    )
+
+async def do_admin_promo_count(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if message.text == "Отмена" or message.text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Создание промокода отменено", reply_markup=ADMIN_KB)
+        return
+    
+    try:
+        count = int(message.text)
+        if count < 1 or count > 10000:
+            raise ValueError
+    except:
+        return await message.answer("❌ Неверное количество. Введи число от 1 до 10000")
+    
+    data = await state.get_data()
+    stars = data["promo_stars"]
+    
+    with db() as conn:
+        code = make_code(conn)
+        t = time.time()
+        conn.execute("INSERT INTO codes (code, user_id, created_at, stars, is_admin) VALUES (?,?,?,?,1)",
+                     (code, ADMIN_ID, t, stars))
+    
+    await state.clear()
+    await message.answer(
+        f"✅ <b>ПРОМОКОД СОЗДАН</b>\n\n"
+        f"<code>{code}</code>\n\n"
+        f"<blockquote>💰 Сумма: {stars} ⭐\n"
+        f"👥 Активаций: {count}\n"
+        f"📅 Создан: {time.strftime('%d.%m.%Y %H:%M', time.localtime(t))}</blockquote>\n\n"
+        f"Отправь этот код игрокам!",
+        reply_markup=ADMIN_KB, parse_mode="HTML"
+    )
+
+async def do_admin_list_promos(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    with db() as conn:
+        rows = conn.execute("SELECT code, stars, used_by, created_at, is_admin FROM codes ORDER BY created_at DESC LIMIT 20").fetchall()
+    
+    if not rows:
+        return await message.answer("📋 <b>Промокоды</b>\n\nПока нет созданных кодов.", reply_markup=ADMIN_KB, parse_mode="HTML")
+    
+    lines = []
+    for r in rows:
+        status = "✅ использован" if r["used_by"] else "🟢 активен"
+        creator = "👨‍💼 админ" if r["is_admin"] else "👤 игрок"
+        lines.append(f"<code>{r['code']}</code> · {r['stars']} ⭐ · {status} · {creator}")
+    
+    await message.answer(
+        f"📋 <b>ПОСЛЕДНИЕ 20 КОДОВ</b>\n\n"
+        f"<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        f"Удалить код: /deletepromo CODE",
+        reply_markup=ADMIN_KB, parse_mode="HTML"
+    )
+
+async def do_admin_delete_promo(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    args = message.text.split()
+    if len(args) < 2:
+        return await message.answer("❌ Формат: /deletepromo CODE\n\nПример: /deletepromo SF-ABCD-EFGH")
+    
+    code = args[1].upper()
+    
+    with db() as conn:
+        row = conn.execute("SELECT * FROM codes WHERE code=?", (code,)).fetchone()
+        if not row:
+            return await message.answer(f"❌ Код <code>{code}</code> не найден", reply_markup=ADMIN_KB, parse_mode="HTML")
+        
+        conn.execute("DELETE FROM codes WHERE code=?", (code,))
+    
+    await message.answer(f"✅ Код <code>{code}</code> удалён", reply_markup=ADMIN_KB, parse_mode="HTML")
+
+async def do_admin_give_stars(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    args = message.text.split()
+    if len(args) < 3:
+        return await message.answer(
+            "💰 <b>ВЫДАЧА ЗВЁЗД</b>\n\n"
+            "Формат: /give ID КОЛИЧЕСТВО\n\n"
+            "Пример: /give 123456789 100\n\n"
+            "Или ответь на сообщение игрока:\n"
+            "/give 100",
+            reply_markup=ADMIN_KB, parse_mode="HTML"
+        )
+    
+    if message.reply_to_message:
+        uid = message.reply_to_message.from_user.id
+        try:
+            stars = int(args[1])
+        except:
+            return await message.answer("❌ Неверное количество")
+    else:
+        try:
+            uid = int(args[1])
+            stars = int(args[2])
+        except:
+            return await message.answer("❌ Неверный ID или количество")
+    
+    with db() as conn:
+        ensure_user(conn, uid)
+        add_stars(conn, uid, stars)
+        bal = conn.execute("SELECT stars FROM users WHERE user_id=?", (uid,)).fetchone()["stars"]
+    
+    await message.answer(f"✅ Выдано <b>{stars} ⭐</b>\n\nНовый баланс: {bal} ⭐", reply_markup=ADMIN_KB, parse_mode="HTML")
+    
+    try:
+        await bot.send_message(uid, f"🎁 <b>Администратор начислил тебе {stars} ⭐</b>\n\n💳 Баланс: {bal} ⭐", parse_mode="HTML")
+    except:
+        pass
+
+async def do_admin_broadcast(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        return await message.answer(
+            "📣 <b>РАССЫЛКА</b>\n\n"
+            "Формат: /send ТЕКСТ\n\n"
+            "Пример: /send Всем привет! Новый промокод: SF-ABCD-EFGH",
+            reply_markup=ADMIN_KB, parse_mode="HTML"
+        )
+    
+    text = args[1]
+    
+    with db() as conn:
+        users = conn.execute("SELECT user_id FROM users").fetchall()
+    
+    total = len(users)
+    if total == 0:
+        return await message.answer("❌ Нет пользователей для рассылки", reply_markup=ADMIN_KB)
+    
+    status_msg = await message.answer(f"🚀 Рассылка начата... 0/{total}")
+    
+    success = 0
+    failed = 0
+    
+    for i, user in enumerate(users, 1):
+        try:
+            await bot.send_message(user["user_id"], text, parse_mode="HTML")
+            success += 1
+        except:
+            failed += 1
+        
+        if i % 10 == 0:
+            try:
+                await status_msg.edit_text(f"🚀 Рассылка... {i}/{total}\n✅ {success} · ❌ {failed}")
+            except:
+                pass
+        await asyncio.sleep(0.05)
+    
+    await status_msg.edit_text(
+        f"✅ <b>Рассылка завершена</b>\n\n"
+        f"<blockquote>Всего: {total}\n"
+        f"Доставлено: {success}\n"
+        f"Ошибок: {failed}</blockquote>",
+        reply_markup=ADMIN_KB, parse_mode="HTML"
+    )
+
+# ═══════════ ОСНОВНЫЕ КОМАНДЫ ═══════════
 
 async def do_start(message: types.Message, state: FSMContext):
     await state.clear()
@@ -457,11 +738,17 @@ async def do_ref(message: types.Message, state: FSMContext):
         f"Повторный переход по ссылке награду не даёт.",
         reply_markup=KB, parse_mode="HTML")
 
+async def do_cancel(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("✅ Отменено", reply_markup=KB)
+
 async def fallback(message: types.Message, state: FSMContext):
     await message.answer(
         "🤔 <b>Не понял команду</b>\n\n"
         "Нажми кнопку внизу или открой /help",
         reply_markup=KB, parse_mode="HTML")
+
+# ═══════════ РЕГИСТРАЦИЯ ═══════════
 
 dp.message.register(do_start, Command("start"))
 dp.message.register(do_help, Command("help"))
@@ -470,6 +757,17 @@ dp.message.register(do_use, Command("use", "activate"))
 dp.message.register(do_profile, Command("profile"))
 dp.message.register(do_codes, Command("codes"))
 dp.message.register(do_ref, Command("ref"))
+dp.message.register(do_cancel, Command("cancel"))
+
+dp.message.register(do_admin, Command("admin"))
+dp.message.register(do_admin_stats, F.text == "📊 Статистика")
+dp.message.register(do_admin_create_promo_start, F.text == "🎁 Создать промокод")
+dp.message.register(do_admin_promo_sum, St.waiting_promo_sum)
+dp.message.register(do_admin_promo_count, St.waiting_promo_count)
+dp.message.register(do_admin_list_promos, F.text == "📋 Список промокодов")
+dp.message.register(do_admin_delete_promo, Command("deletepromo"))
+dp.message.register(do_admin_give_stars, Command("give"))
+dp.message.register(do_admin_broadcast, Command("send"))
 
 dp.message.register(do_generate, F.text == B_GEN)
 dp.message.register(do_profile, F.text == B_PROF)
