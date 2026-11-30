@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN = "9088817673:AAHgnHoqqt7SMEhSI9gHy1MRdpsYkt4VeZg"
+BOT_TOKEN = "9088817673:AAEHEgcm72HRNL8v9vLVAQPprNdM-91wAxo"
 ADMIN_ID = 8907438590
 
 START_TOKENS = 5
