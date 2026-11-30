@@ -1,4 +1,4 @@
-import asyncio, random, sqlite3, os, time, contextlib, string
+import asyncio, random, sqlite3, os, time, contextlib, string, math
 from html import escape
 from threading import Thread
 from flask import Flask
@@ -6,21 +6,45 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN = "9088817673:AAHu06D2C2_-ae0urDlKLZ3LLI-Z1bngTMw"      # 👈 токен от @BotFather
-ADMIN_ID = 8907438590            # 👈 твой Telegram ID
+BOT_TOKEN = "9088817673:AAH9CmjczkiGBUtk3dzB_M6789RWeJyMeSM"
+ADMIN_ID = 8907438590
 
-START_TOKENS   = 5
-GEN_REWARD     = 1
-GEN_COOLDOWN   = 45 * 60 * 60
-REF_REWARD     = 2
-REF_NEWBIE     = 1
+START_TOKENS = 5
+GEN_REWARD = 1
+GEN_COOLDOWN = 45 * 60 * 60
+REF_REWARD = 2
+REF_NEWBIE = 1
 REF_MILESTONES = {1: 2, 3: 5, 5: 10, 10: 25, 25: 60}
-CODE_PREFIX    = "SF"
+CODE_PREFIX = "SF"
 
 MIN_STARS = 5
 MAX_STARS = 1500
+
+# Мины
+MINES_BET_MIN = 10
+MINES_BET_MAX = 1000
+MINES_FIELD = 25  # 5x5
+MINES_OPTIONS = [3, 5, 10, 15, 20]
+
+# Крафт
+CRAFT_RECIPES = {
+    "common": {"name": "🎁 Обычный подарок", "wood": 5, "metal": 3, "crystal": 0, "income": 5},
+    "rare": {"name": "🎀 Редкий подарок", "wood": 10, "metal": 5, "crystal": 1, "income": 20},
+    "legendary": {"name": "👑 Легендарный", "wood": 20, "metal": 10, "crystal": 3, "income": 100},
+}
+
+# Вывод
+WITHDRAW_MIN = 400
+WITHDRAW_DELAY = 48 * 60 * 60  # 48 часов
+
+# Магазин
+SHOP_BONUSES = {
+    "bonus15": {"name": "Бонус +15%", "price": 50, "mult": 0.15},
+    "bonus23": {"name": "Бонус +23%", "price": 85, "mult": 0.23},
+}
 # ═══════════════════════════════════════════════════════════
 
 if BOT_TOKEN == "ВСТАВЬ_ТОКЕН" or ":" not in BOT_TOKEN:
@@ -32,6 +56,11 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+
+class St(StatesGroup):
+    mines_bet = State()
+    mines_mines = State()
+    mines_playing = State()
 
 def esc(s):
     return escape(str(s)) if s else ""
@@ -70,7 +99,13 @@ def init_db():
             ref_paid INTEGER DEFAULT 0,
             activated INTEGER DEFAULT 0,
             ref_earned INTEGER DEFAULT 0,
-            welcome INTEGER DEFAULT 0
+            welcome INTEGER DEFAULT 0,
+            wood INTEGER DEFAULT 0,
+            metal INTEGER DEFAULT 0,
+            crystal INTEGER DEFAULT 0,
+            bonus_mult REAL DEFAULT 1.0,
+            last_withdraw REAL DEFAULT 0,
+            withdraw_pending INTEGER DEFAULT 0
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS codes (
             code TEXT PRIMARY KEY,
@@ -90,12 +125,38 @@ def init_db():
             n INTEGER,
             PRIMARY KEY (user_id, n)
         )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS mines_games (
+            user_id INTEGER,
+            bet INTEGER,
+            mines_count INTEGER,
+            opened INTEGER DEFAULT 0,
+            multiplier REAL DEFAULT 1.0,
+            created_at REAL,
+            PRIMARY KEY (user_id)
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS crafts (
+            user_id INTEGER,
+            craft_type TEXT,
+            qty INTEGER DEFAULT 1,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS withdrawals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount INTEGER,
+            status TEXT DEFAULT 'pending',
+            created_at REAL,
+            processed_at REAL
+        )""")
         for col, ddl in [
             ("tokens", "INTEGER DEFAULT 0"), ("stars", "INTEGER DEFAULT 0"),
             ("last_gen", "REAL DEFAULT 0"), ("gens", "INTEGER DEFAULT 0"),
             ("created_at", "REAL DEFAULT 0"), ("referrer_id", "INTEGER DEFAULT 0"),
             ("ref_paid", "INTEGER DEFAULT 0"), ("activated", "INTEGER DEFAULT 0"),
             ("ref_earned", "INTEGER DEFAULT 0"), ("welcome", "INTEGER DEFAULT 0"),
+            ("wood", "INTEGER DEFAULT 0"), ("metal", "INTEGER DEFAULT 0"),
+            ("crystal", "INTEGER DEFAULT 0"), ("bonus_mult", "REAL DEFAULT 1.0"),
+            ("last_withdraw", "REAL DEFAULT 0"), ("withdraw_pending", "INTEGER DEFAULT 0"),
         ]:
             try:
                 c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
@@ -130,6 +191,18 @@ def add_tokens(conn, uid, n):
 
 def add_stars(conn, uid, n):
     conn.execute("UPDATE users SET stars = MAX(0, stars + ?) WHERE user_id=?", (n, uid))
+
+def apply_bonus(conn, uid, amount):
+    """Применяет бонусный множитель к начислению"""
+    u = conn.execute("SELECT bonus_mult FROM users WHERE user_id=?", (uid,)).fetchone()
+    bonus = u["bonus_mult"] if u else 1.0
+    final = int(amount * bonus)
+    return final
+
+def add_stars_with_bonus(conn, uid, amount):
+    final = apply_bonus(conn, uid, amount)
+    add_stars(conn, uid, final)
+    return final
 
 def plural(n, a, b, c):
     n = abs(n) % 100
@@ -193,12 +266,14 @@ def activate_user(conn, uid):
         return None
     c.execute("UPDATE users SET activated=1 WHERE user_id=?", (uid,))
     add_tokens(conn, uid, REF_NEWBIE)
+    # Даем ресурсы за активацию
+    conn.execute("UPDATE users SET wood = wood + 2 WHERE user_id=?", (uid,))
     ref = u["referrer_id"]
     if not ref or u["ref_paid"]:
         return None
     c.execute("UPDATE users SET ref_paid=1 WHERE user_id=?", (uid,))
     add_tokens(conn, ref, REF_REWARD)
-    c.execute("UPDATE users SET ref_earned = ref_earned + ? WHERE user_id=?", (REF_REWARD, ref))
+    conn.execute("UPDATE users SET ref_earned = ref_earned + ? WHERE user_id=?", (REF_REWARD, ref))
     active = c.execute("SELECT COUNT(*) n FROM users WHERE referrer_id=? AND activated=1", (ref,)).fetchone()["n"]
     bonus = 0
     for n, reward in REF_MILESTONES.items():
@@ -209,12 +284,24 @@ def activate_user(conn, uid):
             bonus += reward
     return {"ref": ref, "active": active, "bonus": bonus}
 
+def get_passive_income(conn, uid):
+    """Считает пассивный доход от крафтов"""
+    crafts = conn.execute("SELECT craft_type, qty FROM crafts WHERE user_id=?", (uid,)).fetchall()
+    total = 0
+    for craft in crafts:
+        recipe = CRAFT_RECIPES.get(craft["craft_type"])
+        if recipe:
+            total += recipe["income"] * craft["qty"]
+    return total
+
 # ═══════════ КЛАВИАТУРЫ ═══════════
 
 KB = ReplyKeyboardMarkup(keyboard=[
     [KeyboardButton(text="🎟 Сгенерировать"), KeyboardButton(text="🏆 Топ")],
     [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="👥 Рефералы")],
-    [KeyboardButton(text="📋 Мои коды")],
+    [KeyboardButton(text="📋 Мои коды"), KeyboardButton(text="💣 Мины")],
+    [KeyboardButton(text="🎨 Крафт"), KeyboardButton(text="🛍 Магазин")],
+    [KeyboardButton(text="💸 Вывод")],
 ], resize_keyboard=True, input_field_placeholder="Выбери действие")
 
 ADMIN_KB = ReplyKeyboardMarkup(keyboard=[
@@ -226,70 +313,466 @@ ADMIN_KB = ReplyKeyboardMarkup(keyboard=[
 HELP = (
     "📖 <b>КАК ЭТО РАБОТАЕТ</b>\n\n"
     "<b>1 · Генерация</b>\n"
-    "/generate — создать промокод\n"
-    "Каждый код несёт от <b>5 до 1500 ⭐</b>\n"
-    "Большие суммы 100–1500 ⭐ выпадают с шансом <b>5%</b>\n"
-    "Генерация доступна раз в <b>45 часов</b>\n"
-    "За генерацию также +1 🪙 токен\n\n"
+    "/generate — создать промокод (5–1500 ⭐)\n"
+    "Генерация раз в 45 часов, +1 🪙 токен\n\n"
     "<b>2 · Активация</b>\n"
-    "/use CODE — забрать звёзды с кода\n"
-    "Код можно активировать несколько раз (если админ так настроил)\n\n"
-    "<b>3 · Профиль и рефералы</b>\n"
-    "/profile — баланс и таймер\n"
-    "/top — таблица лидеров по звёздам\n"
-    "/codes — созданные коды\n"
-    "/ref — ссылка и награды за друзей\n\n"
-    "<b>Админ-команды</b>\n"
-    "/admin — админ-панель\n"
-    "/mkpromo СУММА КОЛИЧЕСТВО — создать промокод\n"
-    "/promos — список всех кодов\n"
-    "/delpromo CODE — удалить код\n"
-    "/give ID СУММА — выдать звёзды\n"
-    "/send ТЕКСТ — рассылка всем"
+    "/use CODE — забрать звёзды с кода\n\n"
+    "<b>3 · Мины 💣</b>\n"
+    "/mines — игра на звёзды\n"
+    "Открывай клетки, избегай мин\n"
+    "Забирай выигрыш в любой момент\n\n"
+    "<b>4 · Крафт 🎨</b>\n"
+    "/craft — создавай подарки из ресурсов\n"
+    "Подарки дают пассивный доход\n\n"
+    "<b>5 · Магазин 🛍</b>\n"
+    "/shop — покупай бонусы к прибыли\n\n"
+    "<b>6 · Вывод 💸</b>\n"
+    "/withdraw — выведи от 400 ⭐\n"
+    "Ожидание 48 часов\n\n"
+    "<b>Профиль и рефералы</b>\n"
+    "/profile · /top · /codes · /ref"
 )
 
-# ═══════════ ТАБЛИЦА ЛИДЕРОВ ═══════════
+# ═══════════ МИНЫ ═══════════
 
-async def do_top(message: types.Message, state: FSMContext):
+def calc_mines_multiplier(opened, total_cells, mines_count):
+    """Формула множителя для мин"""
+    if opened == 0:
+        return 1.0
+    safe_cells = total_cells - mines_count
+    if opened > safe_cells:
+        return 0
+    # Формула: произведение вероятностей
+    mult = 1.0
+    for i in range(opened):
+        mult *= (total_cells - i) / (safe_cells - i)
+    return round(mult * 0.97, 2)  # 3% комиссия
+
+async def do_mines(message: types.Message, state: FSMContext):
     await state.clear()
     uid = message.from_user.id
     
     with db() as conn:
-        ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
-        
-        # Получаем топ-10 игроков
-        top = conn.execute(
-            "SELECT user_id, username, first_name, stars FROM users ORDER BY stars DESC LIMIT 10"
-        ).fetchall()
-        
-        # Получаем позицию текущего пользователя
-        my_pos = conn.execute(
-            "SELECT COUNT(*) + 1 as pos FROM users WHERE stars > (SELECT stars FROM users WHERE user_id = ?)",
-            (uid,)
-        ).fetchone()["pos"]
-        
-        my_stars = conn.execute(
-            "SELECT stars FROM users WHERE user_id = ?", (uid,)
-        ).fetchone()["stars"]
-    
-    if not top:
-        return await message.answer("🏆 <b>Таблица лидеров</b>\n\nПока нет игроков.", reply_markup=KB, parse_mode="HTML")
-    
-    medals = ["🥇", "🥈", "🥉"]
-    lines = []
-    
-    for i, user in enumerate(top, 1):
-        medal = medals[i-1] if i <= 3 else f"<b>{i}.</b>"
-        name = f"@{esc(user['username'])}" if user["username"] else esc(user["first_name"] or "Игрок")
-        lines.append(f"{medal} {name} — <b>{user['stars']} ⭐</b>")
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        bal = u["stars"]
     
     await message.answer(
-        f"🏆 <b>ТОП ПО ЗВЁЗДАМ</b>\n\n"
-        f"<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
-        f"📍 <b>Твоё место:</b> {my_pos}\n"
-        f"⭐ <b>Твои звёзды:</b> {my_stars}",
+        f"💣 <b>МИНЫ</b>\n\n"
+        f"Открывай клетки на поле 5×5, избегай мин!\n"
+        f"Чем больше открыл — тем выше множитель.\n"
+        f"Забирай выигрыш в любой момент.\n\n"
+        f"💳 Баланс: <b>{bal} ⭐</b>\n\n"
+        f"<b>Как играть:</b>\n"
+        f"<code>/mines СТАВКА МИНЫ</code>\n\n"
+        f"<b>Примеры:</b>\n"
+        f"<code>/mines 50 5</code> — ставка 50⭐, 5 мин\n"
+        f"<code>/mines 100 10</code> — ставка 100⭐, 10 мин\n\n"
+        f"<b>Доступно мин:</b> {', '.join(str(m) for m in MINES_OPTIONS)}\n"
+        f"<b>Ставка:</b> от {MINES_BET_MIN} до {MINES_BET_MAX} ⭐",
         reply_markup=KB, parse_mode="HTML"
     )
+
+async def do_mines_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    args = message.text.split()
+    
+    if len(args) < 3:
+        return await message.answer(
+            "❌ <b>Неверный формат</b>\n\n"
+            "Используй: <code>/mines СТАВКА МИНЫ</code>\n\n"
+            "Пример: <code>/mines 50 5</code>",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    try:
+        bet = int(args[1])
+        mines_count = int(args[2])
+    except ValueError:
+        return await message.answer("❌ Ставка и количество мин должны быть числами", reply_markup=KB)
+    
+    if bet < MINES_BET_MIN or bet > MINES_BET_MAX:
+        return await message.answer(f"❌ Ставка от {MINES_BET_MIN} до {MINES_BET_MAX} ⭐", reply_markup=KB)
+    
+    if mines_count not in MINES_OPTIONS:
+        return await message.answer(f"❌ Количество мин: {', '.join(str(m) for m in MINES_OPTIONS)}", reply_markup=KB)
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        if u["stars"] < bet:
+            return await message.answer(f"❌ Недостаточно звёзд. Нужно {bet} ⭐", reply_markup=KB)
+        
+        # Проверяем, нет ли активной игры
+        existing = conn.execute("SELECT 1 FROM mines_games WHERE user_id=?", (uid,)).fetchone()
+        if existing:
+            return await message.answer("⚠️ У тебя уже есть активная игра. Заверши её сначала.", reply_markup=KB)
+        
+        # Списываем ставку
+        add_stars(conn, uid, -bet)
+        
+        # Создаём игру
+        t = time.time()
+        conn.execute("INSERT INTO mines_games (user_id, bet, mines_count, opened, multiplier, created_at) VALUES (?,?,?,?,1.0,?)",
+                     (uid, bet, mines_count, 0, t))
+        
+        bal = conn.execute("SELECT stars FROM users WHERE user_id=?", (uid,)).fetchone()["stars"]
+    
+    await state.update_data(mines_bet=bet, mines_count=mines_count, opened=0, multiplier=1.0)
+    await state.set_state(St.mines_playing)
+    
+    await message.answer(
+        f"💣 <b>ИГРА НАЧАЛАСЬ</b>\n\n"
+        f"Ставка: <b>{bet} ⭐</b>\n"
+        f"Мин на поле: <b>{mines_count}</b>\n"
+        f"Открыто клеток: <b>0</b>\n"
+        f"Множитель: <b>x1.0</b>\n"
+        f"Выигрыш: <b>{bet} ⭐</b>\n\n"
+        f"💳 Баланс: {bal} ⭐\n\n"
+        f"<b>Команды:</b>\n"
+        f"<code>/open</code> — открыть клетку\n"
+        f"<code>/cashout</code> — забрать выигрыш\n"
+        f"<code>/mines</code> — новая игра",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+async def do_mines_open(message: types.Message, state: FSMContext):
+    if await state.get_state() != St.mines_playing.state:
+        return await message.answer("❌ У тебя нет активной игры. Начни: <code>/mines СТАВКА МИНЫ</code>", reply_markup=KB, parse_mode="HTML")
+    
+    uid = message.from_user.id
+    data = await state.get_data()
+    bet = data["mines_bet"]
+    mines_count = data["mines_count"]
+    opened = data["opened"]
+    
+    with db() as conn:
+        game = conn.execute("SELECT * FROM mines_games WHERE user_id=?", (uid,)).fetchone()
+        if not game:
+            await state.clear()
+            return await message.answer("❌ Игра не найдена", reply_markup=KB)
+        
+        # Проверяем, не попал ли на мину (30% шанс при каждом открытии, растёт с количеством мин)
+        hit_chance = mines_count / MINES_FIELD
+        if random.random() < hit_chance:
+            # Проигрыш
+            conn.execute("DELETE FROM mines_games WHERE user_id=?", (uid,))
+            await state.clear()
+            return await message.answer(
+                f"💥 <b>ПОДОРВАЛСЯ!</b>\n\n"
+                f"Ты открыл {opened} клеток и попал на мину.\n"
+                f"Ставка <b>{bet} ⭐</b> сгорела.\n\n"
+                f"Попробуй ещё раз: <code>/mines СТАВКА МИНЫ</code>",
+                reply_markup=KB, parse_mode="HTML"
+            )
+        
+        # Успех
+        opened += 1
+        multiplier = calc_mines_multiplier(opened, MINES_FIELD, mines_count)
+        conn.execute("UPDATE mines_games SET opened=?, multiplier=? WHERE user_id=?", (opened, multiplier, uid))
+        await state.update_data(opened=opened, multiplier=multiplier)
+    
+    win = int(bet * multiplier)
+    
+    await message.answer(
+        f"✅ <b>КЛЕТКА ОТКРЫТА!</b>\n\n"
+        f"Открыто: <b>{opened}</b>\n"
+        f"Множитель: <b>x{multiplier}</b>\n"
+        f"Выигрыш: <b>{win} ⭐</b>\n\n"
+        f"<code>/open</code> — ещё клетку\n"
+        f"<code>/cashout</code> — забрать {win} ⭐",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+async def do_mines_cashout(message: types.Message, state: FSMContext):
+    if await state.get_state() != St.mines_playing.state:
+        return await message.answer("❌ У тебя нет активной игры", reply_markup=KB)
+    
+    uid = message.from_user.id
+    data = await state.get_data()
+    bet = data["mines_bet"]
+    multiplier = data["multiplier"]
+    opened = data["opened"]
+    
+    win = int(bet * multiplier)
+    
+    with db() as conn:
+        conn.execute("DELETE FROM mines_games WHERE user_id=?", (uid,))
+        final = add_stars_with_bonus(conn, uid, win)
+        bal = conn.execute("SELECT stars FROM users WHERE user_id=?", (uid,)).fetchone()["stars"]
+    
+    await state.clear()
+    
+    await message.answer(
+        f"🎉 <b>ВЫИГРЫШ ЗАБРАН!</b>\n\n"
+        f"Открыто клеток: <b>{opened}</b>\n"
+        f"Множитель: <b>x{multiplier}</b>\n"
+        f"Выигрыш: <b>+{final} ⭐</b> (с бонусом)\n"
+        f"💳 Баланс: <b>{bal} ⭐</b>\n\n"
+        f"Новая игра: <code>/mines СТАВКА МИНЫ</code>",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+# ═══════════ КРАФТ ═══════════
+
+async def do_craft(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        wood = u["wood"]
+        metal = u["metal"]
+        crystal = u["crystal"]
+        
+        # Считаем пассивный доход
+        income = get_passive_income(conn, uid)
+    
+    recipes_text = []
+    for key, recipe in CRAFT_RECIPES.items():
+        can_craft = wood >= recipe["wood"] and metal >= recipe["metal"] and crystal >= recipe["crystal"]
+        status = "✅" if can_craft else "❌"
+        recipes_text.append(
+            f"{status} <b>{recipe['name']}</b>\n"
+            f"   🪵 {recipe['wood']} · 🔩 {recipe['metal']} · 💎 {recipe['crystal']}\n"
+            f"   Доход: +{recipe['income']} ⭐/день\n"
+            f"   <code>/craft {key}</code>"
+        )
+    
+    await message.answer(
+        f"🎨 <b>КРАФТ ПОДАРКОВ</b>\n\n"
+        f"<b>Твои ресурсы:</b>\n"
+        f"🪵 Дерево: {wood}\n"
+        f"🔩 Металл: {metal}\n"
+        f"💎 Кристалл: {crystal}\n\n"
+        f"<b>Пассивный доход:</b> {income} ⭐/день\n\n"
+        f"<b>Рецепты:</b>\n" + "\n\n".join(recipes_text) + "\n\n"
+        f"<b>Как получить ресурсы:</b>\n"
+        f"🪵 +2 за генерацию кода\n"
+        f"🔩 +1 за активацию чужого кода\n"
+        f"💎 +1 за код на 100+ ⭐",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+async def do_craft_item(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    args = message.text.split()
+    
+    if len(args) < 2:
+        return await message.answer(
+            "❌ <b>Неверный формат</b>\n\n"
+            "Используй: <code>/craft ТИП</code>\n\n"
+            "Доступно: common, rare, legendary\n"
+            "Пример: <code>/craft common</code>",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    craft_type = args[1].lower()
+    if craft_type not in CRAFT_RECIPES:
+        return await message.answer("❌ Неверный тип. Доступно: common, rare, legendary", reply_markup=KB)
+    
+    recipe = CRAFT_RECIPES[craft_type]
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        
+        if u["wood"] < recipe["wood"] or u["metal"] < recipe["metal"] or u["crystal"] < recipe["crystal"]:
+            return await message.answer(
+                f"❌ <b>Недостаточно ресурсов</b>\n\n"
+                f"Нужно: 🪵 {recipe['wood']} · 🔩 {recipe['metal']} · 💎 {recipe['crystal']}\n"
+                f"У тебя: 🪵 {u['wood']} · 🔩 {u['metal']} · 💎 {u['crystal']}",
+                reply_markup=KB, parse_mode="HTML"
+            )
+        
+        # Списываем ресурсы
+        conn.execute("UPDATE users SET wood = wood - ?, metal = metal - ?, crystal = crystal - ? WHERE user_id=?",
+                     (recipe["wood"], recipe["metal"], recipe["crystal"], uid))
+        
+        # Создаём крафт
+        conn.execute("INSERT INTO crafts (user_id, craft_type, qty, created_at) VALUES (?,?,1,?)",
+                     (uid, craft_type, time.time()))
+        
+        income = get_passive_income(conn, uid)
+    
+    await message.answer(
+        f"✅ <b>{recipe['name']} СОЗДАН!</b>\n\n"
+        f"Теперь ты получаешь <b>+{recipe['income']} ⭐/день</b>\n"
+        f"Общий пассивный доход: <b>{income} ⭐/день</b>\n\n"
+        f"Смотреть все крафты: /craft",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+# ═══════════ МАГАЗИН ═══════════
+
+async def do_shop(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        current_mult = u["bonus_mult"]
+        bal = u["stars"]
+    
+    items = []
+    for key, item in SHOP_BONUSES.items():
+        items.append(
+            f"<b>{item['name']}</b>\n"
+            f"   Цена: {item['price']} ⭐\n"
+            f"   Бонус: +{int(item['mult']*100)}% к прибыли\n"
+            f"   <code>/buy {key}</code>"
+        )
+    
+    await message.answer(
+        f"🛍 <b>МАГАЗИН БОНУСОВ</b>\n\n"
+        f"💳 Баланс: <b>{bal} ⭐</b>\n"
+        f"📈 Твой бонус: <b>+{int((current_mult-1)*100)}%</b>\n\n"
+        f"<b>Доступно:</b>\n" + "\n\n".join(items) + "\n\n"
+        f"Бонус применяется ко всем начислениям звёзд.",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+async def do_buy(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    args = message.text.split()
+    
+    if len(args) < 2:
+        return await message.answer(
+            "❌ <b>Неверный формат</b>\n\n"
+            "Используй: <code>/buy ТИП</code>\n\n"
+            "Доступно: bonus15, bonus23\n"
+            "Пример: <code>/buy bonus15</code>",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    item_key = args[1].lower()
+    if item_key not in SHOP_BONUSES:
+        return await message.answer("❌ Неверный тип. Доступно: bonus15, bonus23", reply_markup=KB)
+    
+    item = SHOP_BONUSES[item_key]
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        
+        if u["stars"] < item["price"]:
+            return await message.answer(f"❌ Недостаточно звёзд. Нужно {item['price']} ⭐", reply_markup=KB)
+        
+        # Списываем звёзды
+        add_stars(conn, uid, -item["price"])
+        
+        # Применяем бонус (суммируется)
+        new_mult = u["bonus_mult"] + item["mult"]
+        conn.execute("UPDATE users SET bonus_mult = ? WHERE user_id=?", (new_mult, uid))
+        
+        bal = conn.execute("SELECT stars FROM users WHERE user_id=?", (uid,)).fetchone()["stars"]
+    
+    await message.answer(
+        f"✅ <b>{item['name']} КУПЛЕН!</b>\n\n"
+        f"Списано: {item['price']} ⭐\n"
+        f"Твой бонус: <b>+{int((new_mult-1)*100)}%</b>\n"
+        f"💳 Баланс: {bal} ⭐\n\n"
+        f"Теперь все начисления увеличены на {int((new_mult-1)*100)}%!",
+        reply_markup=KB, parse_mode="HTML"
+    )
+
+# ═══════════ ВЫВОД ═══════════
+
+async def do_withdraw(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    
+    with db() as conn:
+        u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        bal = u["stars"]
+        last_withdraw = u["last_withdraw"]
+        pending = u["withdraw_pending"]
+    
+    if bal < WITHDRAW_MIN:
+        return await message.answer(
+            f"❌ <b>Недостаточно звёзд для вывода</b>\n\n"
+            f"Минимум: {WITHDRAW_MIN} ⭐\n"
+            f"У тебя: {bal} ⭐\n\n"
+            f"Копи ещё!",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    if last_withdraw and (time.time() - last_withdraw) < WITHDRAW_DELAY:
+        left = WITHDRAW_DELAY - (time.time() - last_withdraw)
+        return await message.answer(
+            f"⏳ <b>Вывод недоступен</b>\n\n"
+            f"Последний вывод был {fmt_left(time.time() - last_withdraw)} назад.\n"
+            f"Следующий через: <b>{fmt_left(left)}</b>",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    if pending:
+        return await message.answer(
+            f"⏳ <b>У тебя уже есть заявка на вывод</b>\n\n"
+            f"Ожидай подтверждения (до 48 часов).\n"
+            f"Администратор обработает её вручную.",
+            reply_markup=KB, parse_mode="HTML"
+        )
+    
+    # Создаём заявку
+    with db() as conn:
+        conn.execute("INSERT INTO withdrawals (user_id, amount, status, created_at) VALUES (?,?, 'pending', ?)",
+                     (uid, bal, time.time()))
+        conn.execute("UPDATE users SET withdraw_pending = 1, last_withdraw = ? WHERE user_id=?",
+                     (time.time(), uid))
+    
+    await message.answer(
+        f"✅ <b>ЗАЯВКА НА ВЫВОД СОЗДАНА</b>\n\n"
+        f"Сумма: <b>{bal} ⭐</b>\n"
+        f"Статус: ⏳ В обработке\n\n"
+        f"Ожидай до 48 часов. Администратор свяжется с тобой.",
+        reply_markup=KB, parse_mode="HTML"
+    )
+    
+    # Уведомляем админа
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"💸 <b>Новая заявка на вывод</b>\n\n"
+            f"Пользователь: {esc(message.from_user.first_name)} (id {uid})\n"
+            f"Сумма: {bal} ⭐\n\n"
+            f"Обработай: <code>/approve_withdraw {uid}</code>",
+            parse_mode="HTML"
+        )
+    except:
+        pass
+
+async def do_approve_withdraw(message: types.Message, state: FSMContext):
+    """Админ подтверждает вывод"""
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    
+    args = message.text.split()
+    if len(args) < 2:
+        return await message.answer("❌ Формат: <code>/approve_withdraw ID</code>", reply_markup=ADMIN_KB, parse_mode="HTML")
+    
+    try:
+        uid = int(args[1])
+    except:
+        return await message.answer("❌ Неверный ID", reply_markup=ADMIN_KB)
+    
+    with db() as conn:
+        withdrawal = conn.execute("SELECT * FROM withdrawals WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                                  (uid,)).fetchone()
+        if not withdrawal:
+            return await message.answer("❌ Заявка не найдена", reply_markup=ADMIN_KB)
+        
+        amount = withdrawal["amount"]
+        conn.execute("UPDATE withdrawals SET status='approved', processed_at=? WHERE id=?",
+                     (time.time(), withdrawal["id"]))
+        conn.execute("UPDATE users SET stars = 0, withdraw_pending = 0 WHERE user_id=?", (uid,))
+    
+    await message.answer(f"✅ Вывод {amount} ⭐ для пользователя {uid} подтверждён", reply_markup=ADMIN_KB)
+    
+    try:
+        await bot.send_message(uid, f"✅ <b>Вывод подтверждён!</b>\n\nСумма {amount} ⭐ отправлена.", parse_mode="HTML")
+    except:
+        pass
 
 # ═══════════ АДМИН ПАНЕЛЬ ═══════════
 
@@ -306,7 +789,7 @@ async def do_admin(message: types.Message, state: FSMContext):
         total_codes = conn.execute("SELECT COUNT(*) n FROM codes").fetchone()["n"]
         active_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE used_count < max_uses").fetchone()["n"]
         total_stars = conn.execute("SELECT COALESCE(SUM(stars),0) s FROM users").fetchone()["s"]
-        total_tokens = conn.execute("SELECT COALESCE(SUM(tokens),0) t FROM users").fetchone()["t"]
+        pending_withdraws = conn.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
     
     await message.answer(
         f"🛠 <b>АДМИН-ПАНЕЛЬ</b>\n\n"
@@ -314,7 +797,7 @@ async def do_admin(message: types.Message, state: FSMContext):
         f"🎟 Всего кодов: {total_codes}\n"
         f"🟢 Активных кодов: {active_codes}\n"
         f"⭐ Звёзд у игроков: {total_stars}\n"
-        f"🪙 Токенов у игроков: {total_tokens}</blockquote>\n\n"
+        f"💸 Заявок на вывод: {pending_withdraws}</blockquote>\n\n"
         f"Выбери действие или введи команду:",
         reply_markup=ADMIN_KB, parse_mode="HTML"
     )
@@ -331,6 +814,8 @@ async def do_admin_stats(message: types.Message, state: FSMContext):
         admin_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE is_admin=1").fetchone()["n"]
         user_codes = conn.execute("SELECT COUNT(*) n FROM codes WHERE is_admin=0").fetchone()["n"]
         total_stars_given = conn.execute("SELECT COALESCE(SUM(stars * used_count),0) s FROM codes").fetchone()["s"]
+        total_crafts = conn.execute("SELECT COUNT(*) n FROM crafts").fetchone()["n"]
+        pending_withdraws = conn.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
     
     await message.answer(
         f"📊 <b>СТАТИСТИКА</b>\n\n"
@@ -346,7 +831,8 @@ async def do_admin_stats(message: types.Message, state: FSMContext):
         f"<b>Экономика</b>\n"
         f"<blockquote>⭐ Роздано звёзд: {total_stars_given}\n"
         f"⭐ На балансах: {conn.execute('SELECT COALESCE(SUM(stars),0) s FROM users').fetchone()['s']}\n"
-        f"🪙 Токенов у игроков: {conn.execute('SELECT COALESCE(SUM(tokens),0) t FROM users').fetchone()['t']}</blockquote>",
+        f"🎨 Крафтов создано: {total_crafts}\n"
+        f"💸 Заявок на вывод: {pending_withdraws}</blockquote>",
         reply_markup=ADMIN_KB, parse_mode="HTML"
     )
 
@@ -360,8 +846,7 @@ async def do_admin_create_info(message: types.Message, state: FSMContext):
         f"<code>/mkpromo СУММА КОЛИЧЕСТВО</code>\n\n"
         f"<b>Примеры:</b>\n"
         f"<code>/mkpromo 100 50</code> — код на 100⭐, 50 активаций\n"
-        f"<code>/mkpromo 1500 10</code> — код на 1500⭐, 10 активаций\n"
-        f"<code>/mkpromo 50 1</code> — код на 50⭐, 1 активация\n\n"
+        f"<code>/mkpromo 1500 10</code> — код на 1500⭐, 10 активаций\n\n"
         f"<b>Ограничения:</b>\n"
         f"• Сумма: от {MIN_STARS} до {MAX_STARS} ⭐\n"
         f"• Количество активаций: от 1 до 10000\n\n"
@@ -379,9 +864,7 @@ async def do_mkpromo(message: types.Message, state: FSMContext):
         return await message.answer(
             "❌ <b>Неверный формат</b>\n\n"
             "Используй: <code>/mkpromo СУММА КОЛИЧЕСТВО</code>\n\n"
-            "Пример: <code>/mkpromo 100 50</code>\n"
-            "• Сумма: от 5 до 1500 ⭐\n"
-            "• Количество: от 1 до 10000",
+            "Пример: <code>/mkpromo 100 50</code>",
             reply_markup=ADMIN_KB, parse_mode="HTML"
         )
     
@@ -445,7 +928,7 @@ async def do_admin_delete_promo(message: types.Message, state: FSMContext):
     
     args = message.text.split()
     if len(args) < 2:
-        return await message.answer("❌ Формат: <code>/delpromo CODE</code>\n\nПример: <code>/delpromo SF-ABCD-EFGH</code>", reply_markup=ADMIN_KB, parse_mode="HTML")
+        return await message.answer("❌ Формат: <code>/delpromo CODE</code>", reply_markup=ADMIN_KB, parse_mode="HTML")
     
     code = args[1].upper()
     
@@ -469,7 +952,7 @@ async def do_admin_give_stars(message: types.Message, state: FSMContext):
     if message.reply_to_message:
         uid = message.reply_to_message.from_user.id
         if len(args) < 2:
-            return await message.answer("❌ Формат: <code>/give СУММА</code> (ответом на сообщение игрока)", reply_markup=ADMIN_KB, parse_mode="HTML")
+            return await message.answer("❌ Формат: <code>/give СУММА</code>", reply_markup=ADMIN_KB, parse_mode="HTML")
         try:
             stars = int(args[1])
         except:
@@ -479,7 +962,6 @@ async def do_admin_give_stars(message: types.Message, state: FSMContext):
             return await message.answer(
                 "💰 <b>ВЫДАЧА ЗВЁЗД</b>\n\n"
                 "Формат: <code>/give ID СУММА</code>\n\n"
-                "Пример: <code>/give 123456789 100</code>\n\n"
                 "Или ответь на сообщение игрока:\n"
                 "<code>/give 100</code>",
                 reply_markup=ADMIN_KB, parse_mode="HTML"
@@ -511,8 +993,7 @@ async def do_admin_broadcast(message: types.Message, state: FSMContext):
     if len(args) < 2:
         return await message.answer(
             "📣 <b>РАССЫЛКА</b>\n\n"
-            "Формат: <code>/send ТЕКСТ</code>\n\n"
-            "Пример: <code>/send Всем привет! Новый промокод: SF-ABCD-EFGH</code>",
+            "Формат: <code>/send ТЕКСТ</code>",
             reply_markup=ADMIN_KB, parse_mode="HTML"
         )
     
@@ -557,6 +1038,47 @@ async def do_admin_back(message: types.Message, state: FSMContext):
         return
     await state.clear()
     await message.answer("✅ Возврат в обычное меню", reply_markup=KB)
+
+# ═══════════ ТАБЛИЦА ЛИДЕРОВ ═══════════
+
+async def do_top(message: types.Message, state: FSMContext):
+    await state.clear()
+    uid = message.from_user.id
+    
+    with db() as conn:
+        ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
+        
+        top = conn.execute(
+            "SELECT user_id, username, first_name, stars FROM users ORDER BY stars DESC LIMIT 10"
+        ).fetchall()
+        
+        my_pos = conn.execute(
+            "SELECT COUNT(*) + 1 as pos FROM users WHERE stars > (SELECT stars FROM users WHERE user_id = ?)",
+            (uid,)
+        ).fetchone()["pos"]
+        
+        my_stars = conn.execute(
+            "SELECT stars FROM users WHERE user_id = ?", (uid,)
+        ).fetchone()["stars"]
+    
+    if not top:
+        return await message.answer("🏆 <b>Таблица лидеров</b>\n\nПока нет игроков.", reply_markup=KB, parse_mode="HTML")
+    
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    
+    for i, user in enumerate(top, 1):
+        medal = medals[i-1] if i <= 3 else f"<b>{i}.</b>"
+        name = f"@{esc(user['username'])}" if user["username"] else esc(user["first_name"] or "Игрок")
+        lines.append(f"{medal} {name} — <b>{user['stars']} ⭐</b>")
+    
+    await message.answer(
+        f"🏆 <b>ТОП ПО ЗВЁЗДАМ</b>\n\n"
+        f"<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        f"📍 <b>Твоё место:</b> {my_pos}\n"
+        f"⭐ <b>Твои звёзды:</b> {my_stars}",
+        reply_markup=KB, parse_mode="HTML"
+    )
 
 # ═══════════ ОСНОВНЫЕ КОМАНДЫ ═══════════
 
@@ -609,7 +1131,8 @@ async def do_generate(message: types.Message, state: FSMContext):
                 f"Осталось: <b>{fmt_left(left)}</b>\n"
                 f"Будет доступна {ready}\n\n"
                 f"<blockquote>💳 Баланс: {u['tokens']} 🪙 · {u['stars']} ⭐\n"
-                f"🎟 Создано кодов: {u['gens']}</blockquote>\n\n"
+                f"🎟 Создано кодов: {u['gens']}\n"
+                f"🪵 Дерево: {u['wood']} · 🔩 Металл: {u['metal']} · 💎 Кристалл: {u['crystal']}</blockquote>\n\n"
                 f"Пока ждёшь — пригласи друга: /ref",
                 reply_markup=KB, parse_mode="HTML")
             return
@@ -621,9 +1144,15 @@ async def do_generate(message: types.Message, state: FSMContext):
                      (code, uid, t, stars, 1, 0))
         conn.execute("UPDATE users SET last_gen=?, gens=gens+1 WHERE user_id=?", (t, uid))
         add_tokens(conn, uid, GEN_REWARD)
+        
+        # Даём ресурсы за генерацию
+        conn.execute("UPDATE users SET wood = wood + 2 WHERE user_id=?", (uid,))
+        if tier == "big":
+            conn.execute("UPDATE users SET crystal = crystal + 1 WHERE user_id=?", (uid,))
+        
         was_active = u["activated"]
         info = activate_user(conn, uid)
-        u2 = conn.execute("SELECT tokens, stars, gens FROM users WHERE user_id=?", (uid,)).fetchone()
+        u2 = conn.execute("SELECT tokens, stars, gens, wood, metal, crystal FROM users WHERE user_id=?", (uid,)).fetchone()
 
     if info:
         try:
@@ -646,10 +1175,10 @@ async def do_generate(message: types.Message, state: FSMContext):
         f"Награда кода: <b>{stars} ⭐</b>\n"
         f"Активировать: <code>/use {code}</code>\n\n"
         f"<blockquote>🪙 +{GEN_REWARD} токен{act_line}\n"
+        f"🪵 +2 дерева{' + 💎 кристалл' if tier == 'big' else ''}\n"
         f"💳 Баланс: {u2['tokens']} 🪙 · {u2['stars']} ⭐\n"
         f"🎟 Всего кодов: {u2['gens']}</blockquote>\n\n"
-        f"Следующая генерация через <b>45 ч</b>\n"
-        f"Все коды — /codes",
+        f"Следующая генерация через <b>45 ч</b>",
         reply_markup=KB, parse_mode="HTML")
 
 async def do_use(message: types.Message, state: FSMContext):
@@ -660,8 +1189,7 @@ async def do_use(message: types.Message, state: FSMContext):
         await message.answer(
             "🎁 <b>Активация кода</b>\n\n"
             "Формат: <code>/use CODE</code>\n"
-            "Пример: <code>/use SF-ABCD-EFGH</code>\n\n"
-            "Создать код — /generate",
+            "Пример: <code>/use SF-ABCD-EFGH</code>",
             reply_markup=KB, parse_mode="HTML")
         return
     code = args[1].strip().upper()
@@ -669,27 +1197,33 @@ async def do_use(message: types.Message, state: FSMContext):
         ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
         row = conn.execute("SELECT * FROM codes WHERE code=?", (code,)).fetchone()
         if not row:
-            await message.answer("❌ <b>Код не найден</b>\n\nПроверь написание или создай свой — /generate",
-                                 reply_markup=KB, parse_mode="HTML")
+            await message.answer("❌ <b>Код не найден</b>", reply_markup=KB, parse_mode="HTML")
             return
         if row["used_count"] >= row["max_uses"]:
-            await message.answer("⚠️ <b>Лимит активаций исчерпан</b>\n\nЭтот код больше нельзя использовать.",
-                                 reply_markup=KB, parse_mode="HTML")
+            await message.answer("⚠️ <b>Лимит активаций исчерпан</b>", reply_markup=KB, parse_mode="HTML")
             return
         if conn.execute("SELECT 1 FROM code_uses WHERE code=? AND user_id=?", (code, uid)).fetchone():
-            await message.answer("⚠️ <b>Ты уже активировал этот код</b>\n\nОдин код — один раз на человека.",
-                                 reply_markup=KB, parse_mode="HTML")
+            await message.answer("⚠️ <b>Ты уже активировал этот код</b>", reply_markup=KB, parse_mode="HTML")
             return
         stars = row["stars"]
         conn.execute("INSERT INTO code_uses (code, user_id, ts) VALUES (?,?,?)", (code, uid, time.time()))
         conn.execute("UPDATE codes SET used_count = used_count + 1 WHERE code=?", (code,))
-        add_stars(conn, uid, stars)
+        
+        # Применяем бонус
+        final = add_stars_with_bonus(conn, uid, stars)
+        
+        # Даём ресурсы за активацию
+        conn.execute("UPDATE users SET metal = metal + 1 WHERE user_id=?", (uid,))
+        if stars >= 100:
+            conn.execute("UPDATE users SET crystal = crystal + 1 WHERE user_id=?", (uid,))
+        
         bal = conn.execute("SELECT stars, tokens FROM users WHERE user_id=?", (uid,)).fetchone()
     big = stars >= 100
     await message.answer(
         f"{'🔥' if big else '🎉'} <b>КОД АКТИВИРОВАН</b>\n\n"
         f"<code>{code}</code>\n\n"
-        f"Получено: <b>+{stars} ⭐</b>\n"
+        f"Получено: <b>+{final} ⭐</b> (с бонусом)\n"
+        f"🔩 +1 металла{' + 💎 кристалл' if big else ''}\n"
         f"💳 Баланс: <b>{bal['stars']} ⭐</b> · {bal['tokens']} 🪙",
         reply_markup=KB, parse_mode="HTML")
 
@@ -700,13 +1234,15 @@ async def do_profile(message: types.Message, state: FSMContext):
         u = ensure_user(conn, uid, message.from_user.username, message.from_user.first_name)
         total, active = ref_stats(conn, uid)
         used = conn.execute("SELECT COUNT(*) n, COALESCE(SUM(c.stars),0) s FROM code_uses cu JOIN codes c ON cu.code=c.code WHERE cu.user_id=?", (uid,)).fetchone()
-        last = conn.execute("SELECT code, stars FROM codes WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
-                            (uid,)).fetchone()
+        income = get_passive_income(conn, uid)
+        last_withdraw = u["last_withdraw"]
+        withdraw_delay = WITHDRAW_DELAY - (time.time() - last_withdraw) if last_withdraw else 0
+    
     left = gen_left(u)
     status = "🟢 готова сейчас" if left <= 0 else f"⏳ через {fmt_left(left)}"
     name = f"@{esc(u['username'])}" if u["username"] else esc(u["first_name"] or "Игрок")
     since = time.strftime("%d.%m.%Y", time.localtime(u["created_at"] or time.time()))
-    last_line = f"\n🎟 Последний: <code>{last['code']}</code> · {last['stars']} ⭐" if last else ""
+    withdraw_status = f"⏳ Вывод через {fmt_left(withdraw_delay)}" if withdraw_delay > 0 else "✅ Доступен"
 
     await message.answer(
         f"👤 <b>ПРОФИЛЬ</b>\n\n"
@@ -714,13 +1250,22 @@ async def do_profile(message: types.Message, state: FSMContext):
         f"id {uid}\n\n"
         f"<blockquote>⭐ Звёзды: {u['stars']}\n"
         f"🪙 Токены: {u['tokens']}\n"
-        f"🎟 Кодов создано: {u['gens']}\n"
-        f"🎁 Активировано кодов: {used['n']} на {used['s']} ⭐\n"
+        f"📈 Бонус: +{int((u['bonus_mult']-1)*100)}%\n"
+        f"🎁 Пассивный доход: {income} ⭐/день\n"
+        f"💸 Вывод: {withdraw_status}</blockquote>\n\n"
+        f"<b>Ресурсы</b>\n"
+        f"<blockquote>🪵 Дерево: {u['wood']}\n"
+        f"🔩 Металл: {u['metal']}\n"
+        f"💎 Кристалл: {u['crystal']}</blockquote>\n\n"
+        f"<b>Статистика</b>\n"
+        f"<blockquote>🎟 Кодов создано: {u['gens']}\n"
+        f"🎁 Активировано: {used['n']} на {used['s']} ⭐\n"
         f"👥 Приглашено: {total} · активных: {active}\n"
         f"💰 Заработано на друзьях: {u['ref_earned']} 🪙</blockquote>\n\n"
-        f"<b>Генерация</b>\n{status}{last_line}\n\n"
+        f"<b>Генерация</b>\n{status}\n\n"
         f"📅 С нами с {since}",
-        reply_markup=KB, parse_mode="HTML")
+        reply_markup=KB, parse_mode="HTML"
+    )
 
 async def do_codes(message: types.Message, state: FSMContext):
     await state.clear()
@@ -731,10 +1276,7 @@ async def do_codes(message: types.Message, state: FSMContext):
                             "WHERE user_id=? ORDER BY created_at DESC LIMIT 15", (uid,)).fetchall()
         n = conn.execute("SELECT COUNT(*) n FROM codes WHERE user_id=?", (uid,)).fetchone()["n"]
     if not rows:
-        await message.answer(
-            "📋 <b>Мои коды</b>\n\n"
-            "Пока пусто. Создай первый — /generate",
-            reply_markup=KB, parse_mode="HTML")
+        await message.answer("📋 <b>Мои коды</b>\n\nПока пусто. Создай первый — /generate", reply_markup=KB, parse_mode="HTML")
         return
     lines = []
     for r in rows:
@@ -785,15 +1327,11 @@ async def do_ref(message: types.Message, state: FSMContext):
         f"Приглашено: {total} · активных: {active}\n"
         f"Заработано: {earned} 🪙</blockquote>\n\n"
         f"<b>Награды за друзей</b>\n<blockquote>" + "\n".join(ms_lines) + "</blockquote>"
-        f"{progress}{ppl}\n\n"
-        f"Повторный переход по ссылке награду не даёт.",
+        f"{progress}{ppl}",
         reply_markup=KB, parse_mode="HTML")
 
 async def fallback(message: types.Message, state: FSMContext):
-    await message.answer(
-        "🤔 <b>Не понял команду</b>\n\n"
-        "Нажми кнопку внизу или открой /help",
-        reply_markup=KB, parse_mode="HTML")
+    await message.answer("🤔 <b>Не понял команду</b>\n\nНажми кнопку внизу или открой /help", reply_markup=KB, parse_mode="HTML")
 
 # ═══════════ РЕГИСТРАЦИЯ ═══════════
 
@@ -806,6 +1344,18 @@ dp.message.register(do_top, Command("top"))
 dp.message.register(do_codes, Command("codes"))
 dp.message.register(do_ref, Command("ref"))
 
+# Новые команды
+dp.message.register(do_mines, Command("mines"))
+dp.message.register(do_mines_start, St.mines_bet)
+dp.message.register(do_mines_open, Command("open"))
+dp.message.register(do_mines_cashout, Command("cashout"))
+dp.message.register(do_craft, Command("craft"))
+dp.message.register(do_craft_item, Command("craft"))
+dp.message.register(do_shop, Command("shop"))
+dp.message.register(do_buy, Command("buy"))
+dp.message.register(do_withdraw, Command("withdraw"))
+dp.message.register(do_approve_withdraw, Command("approve_withdraw"))
+
 # Админ-команды
 dp.message.register(do_admin, Command("admin"))
 dp.message.register(do_admin_stats, F.text == "📊 Статистика")
@@ -817,14 +1367,17 @@ dp.message.register(do_admin_give_stars, Command("give"))
 dp.message.register(do_admin_broadcast, Command("send"))
 dp.message.register(do_admin_back, F.text == "🔙 Обычное меню")
 
-# Кнопки обычного меню
+# Кнопки
 dp.message.register(do_generate, F.text == "🎟 Сгенерировать")
 dp.message.register(do_top, F.text == "🏆 Топ")
 dp.message.register(do_profile, F.text == "👤 Профиль")
 dp.message.register(do_ref, F.text == "👥 Рефералы")
 dp.message.register(do_codes, F.text == "📋 Мои коды")
+dp.message.register(do_mines, F.text == "💣 Мины")
+dp.message.register(do_craft, F.text == "🎨 Крафт")
+dp.message.register(do_shop, F.text == "🛍 Магазин")
+dp.message.register(do_withdraw, F.text == "💸 Вывод")
 
-# Фолбэк
 dp.message.register(fallback, F.text)
 
 async def main():
