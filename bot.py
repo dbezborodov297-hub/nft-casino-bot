@@ -7,7 +7,7 @@ from aiogram.filters import Command
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.fsm.context import FSMContext
 
-BOT_TOKEN = "9088817673:AAEadYkIHCh8TjIyaYOG3Mm71c_hBlYSzDU"
+BOT_TOKEN = "9088817673:AAECaeb6OitL3NN8YY2MZ0HE3zJGAbVw3Oc"
 ADMIN_ID = 8907438590
 START_TOKENS = 25
 GEN_COST = 3
